@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Run Pharos OOAnalyzer and ooanalyzer-eval across the Matrix10 ELF corpus."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Sequence
+
+
+DEFAULT_IMAGE = "ghcr.io/cmu-sei/pharos:latest"
+DEFAULT_BASE_ADDRESS = 0x400000
+DEFAULT_NAMESPACE = "matrix10"
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+FACTS_NAME = "facts.pl"
+RESULTS_NAME = "results.pl"
+JSON_NAME = "ooanalyzer.json"
+OOANALYZER_LOG_NAME = "ooanalyzer.log"
+EVALUATION_NAME = "evaluation.md"
+EVALUATION_LOG_NAME = "evaluation.log"
+
+
+class Matrix10EvalError(RuntimeError):
+    """A user-actionable runner error."""
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    input_dir: Path
+    output_dir: Path
+    image: str
+    base_address: int
+    namespace: str | None
+    docker: str
+    dry_run: bool
+    eval_only: bool
+    fail_fast: bool
+
+
+@dataclass(frozen=True)
+class RunResult:
+    executable: str
+    status: str
+    detail: str
+
+
+def parse_base_address(value: str) -> int:
+    try:
+        base = int(value, 16)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a hexadecimal address"
+        ) from exc
+    if base <= 0:
+        raise argparse.ArgumentTypeError("base address must be greater than zero")
+    return base
+
+
+def is_elf(path: Path) -> bool:
+    try:
+        with path.open("rb") as stream:
+            return stream.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def discover_executables(input_dir: Path) -> list[Path]:
+    if not input_dir.is_dir():
+        raise Matrix10EvalError(f"input directory does not exist: {input_dir}")
+    executables = sorted(
+        path
+        for path in input_dir.iterdir()
+        if path.is_file() and os.access(path, os.X_OK) and is_elf(path)
+    )
+    if not executables:
+        raise Matrix10EvalError(f"no executable ELF files found in {input_dir}")
+    return executables
+
+
+def select_executables(
+    available: Sequence[Path],
+    requested_names: Sequence[str],
+) -> list[Path]:
+    if not requested_names:
+        return list(available)
+    by_name = {path.name: path for path in available}
+    missing = [name for name in requested_names if name not in by_name]
+    if missing:
+        raise Matrix10EvalError(
+            "unknown executable(s): "
+            + ", ".join(missing)
+            + "; available: "
+            + ", ".join(sorted(by_name))
+        )
+    return [by_name[name] for name in requested_names]
+
+
+def ground_truth_for(binary: Path, input_dir: Path) -> Path:
+    if binary.name.endswith("_stripped"):
+        debug_name = binary.name[: -len("_stripped")] + "_dbg"
+        debug_binary = input_dir / debug_name
+        if not debug_binary.is_file() or not is_elf(debug_binary):
+            raise Matrix10EvalError(
+                f"matching debug ELF for {binary.name} is missing: {debug_binary}"
+            )
+        return debug_binary
+    return binary
+
+
+def _container_artifact_dir(binary: Path) -> PurePosixPath:
+    return PurePosixPath("/output") / binary.name
+
+
+def build_docker_command(config: RunConfig, binary: Path) -> list[str]:
+    container_output = _container_artifact_dir(binary)
+    command = [
+        config.docker,
+        "run",
+        "--rm",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--env",
+        "HOME=/tmp",
+        "--volume",
+        f"{config.input_dir}:/input:ro",
+        "--volume",
+        f"{config.output_dir}:/output",
+        config.image,
+        "ooanalyzer",
+        "--allow-64bit",
+        f"--base-address={hex(config.base_address)}",
+        f"--prolog-facts={container_output / FACTS_NAME}",
+        f"--prolog-results={container_output / RESULTS_NAME}",
+        f"--json={container_output / JSON_NAME}",
+        f"/input/{binary.name}",
+    ]
+    return command
+
+
+def build_evaluation_command(
+    config: RunConfig,
+    binary: Path,
+    ground_truth: Path,
+) -> list[str]:
+    json_path = config.output_dir / binary.name / JSON_NAME
+    command = [
+        sys.executable,
+        "-m",
+        "eval_ooanalyzer",
+        str(json_path),
+        str(ground_truth),
+        "--base-address",
+        hex(config.base_address),
+    ]
+    if config.namespace:
+        command.extend(["--namespace", config.namespace])
+    return command
+
+
+def _command_text(command: Sequence[str]) -> str:
+    return "$ " + shlex.join(command)
+
+
+def _run_analysis(
+    config: RunConfig,
+    binary: Path,
+    run_dir: Path,
+) -> None:
+    command = build_docker_command(config, binary)
+    log_path = run_dir / OOANALYZER_LOG_NAME
+    with log_path.open("w", encoding="utf-8") as log:
+        log.write(_command_text(command) + "\n\n")
+        log.flush()
+        result = subprocess.run(
+            command,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    if result.returncode:
+        raise Matrix10EvalError(
+            f"OOAnalyzer exited with status {result.returncode}; see {log_path}"
+        )
+
+    missing = [
+        run_dir / filename
+        for filename in (FACTS_NAME, RESULTS_NAME, JSON_NAME)
+        if not (run_dir / filename).is_file()
+    ]
+    if missing:
+        raise Matrix10EvalError(
+            "OOAnalyzer completed without required artifact(s): "
+            + ", ".join(str(path) for path in missing)
+        )
+
+
+def _run_evaluation(
+    config: RunConfig,
+    binary: Path,
+    ground_truth: Path,
+    run_dir: Path,
+) -> None:
+    json_path = run_dir / JSON_NAME
+    if not json_path.is_file():
+        raise Matrix10EvalError(f"OOAnalyzer JSON does not exist: {json_path}")
+
+    command = build_evaluation_command(config, binary, ground_truth)
+    report_path = run_dir / EVALUATION_NAME
+    log_path = run_dir / EVALUATION_LOG_NAME
+    with (
+        report_path.open("w", encoding="utf-8") as report,
+        log_path.open("w", encoding="utf-8") as log,
+    ):
+        log.write(_command_text(command) + "\n\n")
+        log.flush()
+        result = subprocess.run(
+            command,
+            stdout=report,
+            stderr=log,
+            text=True,
+        )
+    if result.returncode:
+        raise Matrix10EvalError(
+            f"evaluation exited with status {result.returncode}; see {log_path}"
+        )
+
+
+def run_one(config: RunConfig, binary: Path) -> RunResult:
+    ground_truth = ground_truth_for(binary, config.input_dir)
+    run_dir = config.output_dir / binary.name
+    docker_command = build_docker_command(config, binary)
+    evaluation_command = build_evaluation_command(config, binary, ground_truth)
+
+    if config.dry_run:
+        if not config.eval_only:
+            print(_command_text(docker_command))
+        print(
+            _command_text(evaluation_command)
+            + f" > {shlex.quote(str(run_dir / EVALUATION_NAME))}"
+            + f" 2> {shlex.quote(str(run_dir / EVALUATION_LOG_NAME))}"
+        )
+        return RunResult(binary.name, "dry-run", f"ground truth: {ground_truth.name}")
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if not config.eval_only:
+            _run_analysis(config, binary, run_dir)
+        _run_evaluation(config, binary, ground_truth, run_dir)
+    except Matrix10EvalError as exc:
+        return RunResult(binary.name, "failed", str(exc))
+    return RunResult(binary.name, "ok", str(run_dir))
+
+
+def _print_summary(results: Sequence[RunResult]) -> None:
+    print("\nSummary")
+    print("-------")
+    for result in results:
+        print(f"{result.status:7} {result.executable}: {result.detail}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run Dockerized Pharos OOAnalyzer over the Matrix10 ELF corpus, "
+            "then evaluate every JSON result."
+        )
+    )
+    parser.add_argument(
+        "executables",
+        nargs="*",
+        metavar="EXECUTABLE",
+        help="specific executable filename(s); default: run every ELF in the input directory",
+    )
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        default=PROJECT_ROOT / "executables",
+        help="ELF fixture directory (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=PROJECT_ROOT / "output",
+        help="artifact root directory (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--image",
+        default=os.environ.get("PHAROS_IMAGE", DEFAULT_IMAGE),
+        help="Pharos Docker image (default: %(default)s; or PHAROS_IMAGE)",
+    )
+    parser.add_argument(
+        "--base-address",
+        type=parse_base_address,
+        default=DEFAULT_BASE_ADDRESS,
+        help="PIE analysis base in hexadecimal (default: 0x400000)",
+    )
+    parser.add_argument(
+        "--namespace",
+        default=DEFAULT_NAMESPACE,
+        help="C++ namespace passed to ooanalyzer-eval (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--docker",
+        default="docker",
+        help="Docker-compatible CLI executable (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="reuse existing JSON files and only rerun evaluation",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="stop after the first failed executable",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print commands without creating directories or running tools",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        input_dir = args.input_dir.expanduser().resolve()
+        output_dir = args.output_dir.expanduser().resolve()
+        available = discover_executables(input_dir)
+        executables = select_executables(available, args.executables)
+        if not args.eval_only and not args.dry_run and shutil.which(args.docker) is None:
+            raise Matrix10EvalError(
+                f"Docker-compatible CLI not found in PATH: {args.docker}"
+            )
+        config = RunConfig(
+            input_dir=input_dir,
+            output_dir=output_dir,
+            image=args.image,
+            base_address=args.base_address,
+            namespace=args.namespace or None,
+            docker=args.docker,
+            dry_run=args.dry_run,
+            eval_only=args.eval_only,
+            fail_fast=args.fail_fast,
+        )
+    except Matrix10EvalError as exc:
+        parser.error(str(exc))
+
+    results: list[RunResult] = []
+    for binary in executables:
+        print(f"==> {binary.name}", file=sys.stderr)
+        result = run_one(config, binary)
+        results.append(result)
+        if result.status == "failed":
+            print(f"error: {result.detail}", file=sys.stderr)
+            if config.fail_fast:
+                break
+
+    _print_summary(results)
+    return 1 if any(result.status == "failed" for result in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "matrix10-eval"
+version = "0.1.0"
+description = "Run Dockerized Pharos OOAnalyzer and evaluate the Matrix10 ELF corpus"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "ooanalyzer-eval @ git+https://github.com/sei-eschwartz/ooanalyzer-eval.git@main",
+]
+
+[project.scripts]
+matrix10-eval = "matrix10_eval:main"
+
+[tool.setuptools]
+py-modules = ["matrix10_eval"]
