@@ -79,7 +79,7 @@ class CommandTests(unittest.TestCase):
         )
 
     def test_builds_complete_docker_command(self):
-        command = RUNNER.build_docker_command(
+        command = RUNNER.build_analysis_command(
             self.config,
             self.input_dir / "sample_dbg",
         )
@@ -88,6 +88,7 @@ class CommandTests(unittest.TestCase):
         self.assertIn("ooanalyzer", command)
         self.assertIn("--allow-64bit", command)
         self.assertIn("--base-address=0x400000", command)
+        self.assertIn("--prolog-loglevel=5", command)
         self.assertIn(
             "--prolog-facts=/output/sample_dbg/facts.pl",
             command,
@@ -98,6 +99,36 @@ class CommandTests(unittest.TestCase):
         )
         self.assertIn("--json=/output/sample_dbg/ooanalyzer.json", command)
         self.assertEqual(command[-1], "/input/sample_dbg")
+
+    def test_builds_local_ooanalyzer_command_with_host_paths(self):
+        config = RUNNER.RunConfig(
+            input_dir=self.input_dir,
+            output_dir=self.output_dir,
+            image=RUNNER.DEFAULT_IMAGE,
+            base_address=0x400000,
+            namespace="matrix10",
+            docker="docker",
+            dry_run=False,
+            eval_only=False,
+            fail_fast=False,
+            ooanalyzer=Path("/opt/pharos/bin/ooanalyzer"),
+        )
+        command = RUNNER.build_analysis_command(
+            config,
+            self.input_dir / "sample_dbg",
+        )
+        self.assertEqual(command[0], "/opt/pharos/bin/ooanalyzer")
+        self.assertNotIn("docker", command)
+        self.assertIn(
+            "--prolog-facts=/artifacts/sample_dbg/facts.pl",
+            command,
+        )
+        self.assertIn(
+            "--prolog-results=/artifacts/sample_dbg/results.pl",
+            command,
+        )
+        self.assertIn("--json=/artifacts/sample_dbg/ooanalyzer.json", command)
+        self.assertEqual(command[-1], "/fixtures/sample_dbg")
 
     def test_builds_evaluation_command_with_same_base(self):
         binary = self.input_dir / "sample_stripped"
@@ -141,6 +172,10 @@ class ParsingTests(unittest.TestCase):
     def test_parses_prefixed_and_unprefixed_hex(self):
         self.assertEqual(RUNNER.parse_base_address("400000"), 0x400000)
         self.assertEqual(RUNNER.parse_base_address("0x400000"), 0x400000)
+
+    def test_defaults_prolog_loglevel_to_five(self):
+        args = RUNNER.build_parser().parse_args([])
+        self.assertEqual(args.prolog_loglevel, 5)
 
 
 if __name__ == "__main__":

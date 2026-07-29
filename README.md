@@ -46,7 +46,8 @@ $ uv run matrix10-eval
 
 Each executable is analyzed at base address `0x400000`. The same address is
 passed to `ooanalyzer-eval`, ensuring the PIE symbol addresses and OOAnalyzer
-JSON addresses line up.
+JSON addresses line up. OOAnalyzer's Prolog log level defaults to `5`; override
+it with `--prolog-loglevel`.
 
 Outputs are written under:
 
@@ -85,6 +86,16 @@ Use a different Pharos image:
 ```console
 $ uv run matrix10-eval --image ghcr.io/cmu-sei/pharos:develop
 ```
+
+Use a local OOAnalyzer executable instead of Docker:
+
+```console
+$ uv run matrix10-eval --ooanalyzer /path/to/ooanalyzer
+```
+
+The local process receives host paths for the input executable and generated
+artifacts. When `--ooanalyzer` is supplied, `--image` and `--docker` are
+ignored.
 
 Reuse existing JSON outputs and rerun only the evaluations:
 

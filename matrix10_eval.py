@@ -17,6 +17,7 @@ from typing import Sequence
 DEFAULT_IMAGE = "ghcr.io/cmu-sei/pharos:latest"
 DEFAULT_BASE_ADDRESS = 0x400000
 DEFAULT_NAMESPACE = "matrix10"
+DEFAULT_PROLOG_LOGLEVEL = 5
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 FACTS_NAME = "facts.pl"
@@ -42,6 +43,8 @@ class RunConfig:
     dry_run: bool
     eval_only: bool
     fail_fast: bool
+    prolog_loglevel: int = DEFAULT_PROLOG_LOGLEVEL
+    ooanalyzer: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -118,7 +121,20 @@ def _container_artifact_dir(binary: Path) -> PurePosixPath:
     return PurePosixPath("/output") / binary.name
 
 
-def build_docker_command(config: RunConfig, binary: Path) -> list[str]:
+def build_analysis_command(config: RunConfig, binary: Path) -> list[str]:
+    if config.ooanalyzer is not None:
+        output = config.output_dir / binary.name
+        return [
+            str(config.ooanalyzer),
+            "--allow-64bit",
+            f"--base-address={hex(config.base_address)}",
+            f"--prolog-loglevel={config.prolog_loglevel}",
+            f"--prolog-facts={output / FACTS_NAME}",
+            f"--prolog-results={output / RESULTS_NAME}",
+            f"--json={output / JSON_NAME}",
+            str(binary),
+        ]
+
     container_output = _container_artifact_dir(binary)
     command = [
         config.docker,
@@ -136,6 +152,7 @@ def build_docker_command(config: RunConfig, binary: Path) -> list[str]:
         "ooanalyzer",
         "--allow-64bit",
         f"--base-address={hex(config.base_address)}",
+        f"--prolog-loglevel={config.prolog_loglevel}",
         f"--prolog-facts={container_output / FACTS_NAME}",
         f"--prolog-results={container_output / RESULTS_NAME}",
         f"--json={container_output / JSON_NAME}",
@@ -173,7 +190,7 @@ def _run_analysis(
     binary: Path,
     run_dir: Path,
 ) -> None:
-    command = build_docker_command(config, binary)
+    command = build_analysis_command(config, binary)
     log_path = run_dir / OOANALYZER_LOG_NAME
     with log_path.open("w", encoding="utf-8") as log:
         log.write(_command_text(command) + "\n\n")
@@ -235,12 +252,12 @@ def _run_evaluation(
 def run_one(config: RunConfig, binary: Path) -> RunResult:
     ground_truth = ground_truth_for(binary, config.input_dir)
     run_dir = config.output_dir / binary.name
-    docker_command = build_docker_command(config, binary)
+    analysis_command = build_analysis_command(config, binary)
     evaluation_command = build_evaluation_command(config, binary, ground_truth)
 
     if config.dry_run:
         if not config.eval_only:
-            print(_command_text(docker_command))
+            print(_command_text(analysis_command))
         print(
             _command_text(evaluation_command)
             + f" > {shlex.quote(str(run_dir / EVALUATION_NAME))}"
@@ -307,9 +324,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="C++ namespace passed to ooanalyzer-eval (default: %(default)s)",
     )
     parser.add_argument(
+        "--prolog-loglevel",
+        type=int,
+        choices=range(1, 8),
+        default=DEFAULT_PROLOG_LOGLEVEL,
+        help="OOAnalyzer Prolog log level, from 1 to 7 (default: %(default)s)",
+    )
+    parser.add_argument(
         "--docker",
         default="docker",
         help="Docker-compatible CLI executable (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--ooanalyzer",
+        type=Path,
+        help="path to a local OOAnalyzer executable; bypasses Docker",
     )
     parser.add_argument(
         "--eval-only",
@@ -336,12 +365,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         input_dir = args.input_dir.expanduser().resolve()
         output_dir = args.output_dir.expanduser().resolve()
+        ooanalyzer = (
+            args.ooanalyzer.expanduser().resolve() if args.ooanalyzer else None
+        )
         available = discover_executables(input_dir)
         executables = select_executables(available, args.executables)
-        if not args.eval_only and not args.dry_run and shutil.which(args.docker) is None:
-            raise Matrix10EvalError(
-                f"Docker-compatible CLI not found in PATH: {args.docker}"
-            )
+        if not args.eval_only and not args.dry_run:
+            if ooanalyzer is not None:
+                if not ooanalyzer.is_file() or not os.access(ooanalyzer, os.X_OK):
+                    raise Matrix10EvalError(
+                        f"local OOAnalyzer is not an executable file: {ooanalyzer}"
+                    )
+            elif shutil.which(args.docker) is None:
+                raise Matrix10EvalError(
+                    f"Docker-compatible CLI not found in PATH: {args.docker}"
+                )
         config = RunConfig(
             input_dir=input_dir,
             output_dir=output_dir,
@@ -352,6 +390,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
             eval_only=args.eval_only,
             fail_fast=args.fail_fast,
+            prolog_loglevel=args.prolog_loglevel,
+            ooanalyzer=ooanalyzer,
         )
     except Matrix10EvalError as exc:
         parser.error(str(exc))
