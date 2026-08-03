@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Sequence
+from urllib.parse import quote
 
 
 DEFAULT_IMAGE = "ghcr.io/cmu-sei/pharos:latest"
@@ -26,6 +28,7 @@ JSON_NAME = "ooanalyzer.json"
 OOANALYZER_LOG_NAME = "ooanalyzer.log"
 EVALUATION_NAME = "evaluation.md"
 EVALUATION_LOG_NAME = "evaluation.log"
+SUMMARY_NAME = "summary.md"
 
 
 class Matrix10EvalError(RuntimeError):
@@ -45,6 +48,7 @@ class RunConfig:
     fail_fast: bool
     prolog_loglevel: int = DEFAULT_PROLOG_LOGLEVEL
     ooanalyzer: Path | None = None
+    ooanalyzer_args: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,7 @@ def build_analysis_command(config: RunConfig, binary: Path) -> list[str]:
             f"--prolog-facts={output / FACTS_NAME}",
             f"--prolog-results={output / RESULTS_NAME}",
             f"--json={output / JSON_NAME}",
+            *config.ooanalyzer_args,
             str(binary),
         ]
 
@@ -156,6 +161,7 @@ def build_analysis_command(config: RunConfig, binary: Path) -> list[str]:
         f"--prolog-facts={container_output / FACTS_NAME}",
         f"--prolog-results={container_output / RESULTS_NAME}",
         f"--json={container_output / JSON_NAME}",
+        *config.ooanalyzer_args,
         f"/input/{binary.name}",
     ]
     return command
@@ -282,6 +288,90 @@ def _print_summary(results: Sequence[RunResult]) -> None:
         print(f"{result.status:7} {result.executable}: {result.detail}")
 
 
+def _evaluation_metrics(report_path: Path) -> dict[str, str]:
+    """Extract comparison metrics from an evaluation Markdown report."""
+    try:
+        report = report_path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+
+    overview = re.search(
+        r"Pharos structures: (?P<structures>\d+) "
+        r"\((?P<vftables>\d+) with vftables\); "
+        r"method detection recall (?P<found>\d+)/(?P<total>\d+) "
+        r"\((?P<detection>[0-9.]+)\)",
+        report,
+    )
+    attribution = re.search(
+        r"Micro-averaged over \d+ classes: precision "
+        r"(?P<precision>[0-9.]+|n/a), recall (?P<recall>[0-9.]+|n/a)\.",
+        report,
+    )
+    if overview is None or attribution is None:
+        return {}
+    return {
+        "structures": overview["structures"],
+        "vftables": overview["vftables"],
+        "detection": (
+            f"{overview['found']}/{overview['total']} ({overview['detection']})"
+        ),
+        "precision": attribution["precision"],
+        "recall": attribution["recall"],
+    }
+
+
+def _markdown_cell(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r\n", "<br>")
+        .replace("\n", "<br>")
+        .replace("\r", "<br>")
+    )
+
+
+def _write_output_summary(output_dir: Path, results: Sequence[RunResult]) -> Path:
+    summary_path = output_dir / SUMMARY_NAME
+    lines = [
+        "# Matrix10 evaluation summary",
+        "",
+        "| Executable | Status | Structures | Vftables | Detection recall | "
+        "Attribution precision | Attribution recall | Notes |",
+        "|:-----------|:-------|-----------:|---------:|:-----------------|"
+        "----------------------:|-------------------:|:------|",
+    ]
+    for result in results:
+        executable = (
+            _markdown_cell(result.executable).replace("[", "\\[").replace("]", "\\]")
+        )
+        status = _markdown_cell(result.status)
+        if result.status == "ok":
+            report_path = output_dir / result.executable / EVALUATION_NAME
+            link = f"[{executable}]({quote(result.executable)}/{EVALUATION_NAME})"
+            metrics = _evaluation_metrics(report_path)
+            values = [
+                metrics.get("structures", ""),
+                metrics.get("vftables", ""),
+                metrics.get("detection", ""),
+                metrics.get("precision", ""),
+                metrics.get("recall", ""),
+            ]
+            note = ""
+            if not metrics:
+                note = (
+                    "[Detailed evaluation report]"
+                    f"({quote(result.executable)}/{EVALUATION_NAME})"
+                )
+        else:
+            link = executable
+            values = ["", "", "", "", ""]
+            note = _markdown_cell(result.detail)
+        lines.append(f"| {link} | {status} | {' | '.join(values)} | {note} |")
+
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return summary_path
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -341,6 +431,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="path to a local OOAnalyzer executable; bypasses Docker",
     )
     parser.add_argument(
+        "--args",
+        dest="ooanalyzer_args",
+        nargs=argparse.REMAINDER,
+        default=(),
+        metavar="ARG",
+        help="additional OOAnalyzer arguments; must be the final runner option",
+    )
+    parser.add_argument(
         "--eval-only",
         action="store_true",
         help="reuse existing JSON files and only rerun evaluation",
@@ -392,6 +490,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fail_fast=args.fail_fast,
             prolog_loglevel=args.prolog_loglevel,
             ooanalyzer=ooanalyzer,
+            ooanalyzer_args=tuple(args.ooanalyzer_args),
         )
     except Matrix10EvalError as exc:
         parser.error(str(exc))
@@ -407,6 +506,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 break
 
     _print_summary(results)
+    if not config.dry_run:
+        _write_output_summary(config.output_dir, results)
     return 1 if any(result.status == "failed" for result in results) else 0
 
 

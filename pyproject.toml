@@ -9,7 +9,7 @@ description = "Run Dockerized Pharos OOAnalyzer and evaluate the Matrix10 ELF co
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "ooanalyzer-eval @ git+https://github.com/sei-eschwartz/ooanalyzer-eval.git@main",
+    "ooanalyzer-eval",
 ]
 
 [project.scripts]
@@ -17,3 +17,6 @@ matrix10-eval = "matrix10_eval:main"
 
 [tool.setuptools]
 py-modules = ["matrix10_eval"]
+
+[tool.uv.sources]
+ooanalyzer-eval = { path = "../ooanalyzer-eval", editable = true }

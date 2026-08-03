@@ -15,16 +15,22 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "ooanalyzer-eval", git = "https://github.com/sei-eschwartz/ooanalyzer-eval.git?rev=main" }]
+requires-dist = [{ name = "ooanalyzer-eval", editable = "../ooanalyzer-eval" }]
 
 [[package]]
 name = "ooanalyzer-eval"
 version = "0.1.0"
-source = { git = "https://github.com/sei-eschwartz/ooanalyzer-eval.git?rev=main#0f1b0d5a6397d184324907cfbbacf67bd2b0a314" }
+source = { editable = "../ooanalyzer-eval" }
 dependencies = [
     { name = "pyelftools", version = "0.32", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
     { name = "pyelftools", version = "0.33", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
     { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pyelftools", specifier = ">=0.32" },
+    { name = "pyyaml", specifier = ">=6.0.3" },
 ]
 
 [[package]]

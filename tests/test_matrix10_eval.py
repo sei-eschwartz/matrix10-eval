@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import contextlib
+import dataclasses
 import importlib.util
 import io
 import os
@@ -130,6 +131,20 @@ class CommandTests(unittest.TestCase):
         self.assertIn("--json=/artifacts/sample_dbg/ooanalyzer.json", command)
         self.assertEqual(command[-1], "/fixtures/sample_dbg")
 
+    def test_passes_additional_args_to_ooanalyzer(self):
+        config = dataclasses.replace(
+            self.config,
+            ooanalyzer_args=("--no-guessing", "--threads=1"),
+        )
+        command = RUNNER.build_analysis_command(
+            config,
+            self.input_dir / "sample_dbg",
+        )
+        self.assertEqual(
+            command[-3:],
+            ["--no-guessing", "--threads=1", "/input/sample_dbg"],
+        )
+
     def test_builds_evaluation_command_with_same_base(self):
         binary = self.input_dir / "sample_stripped"
         ground_truth = self.input_dir / "sample_dbg"
@@ -176,6 +191,49 @@ class ParsingTests(unittest.TestCase):
     def test_defaults_prolog_loglevel_to_five(self):
         args = RUNNER.build_parser().parse_args([])
         self.assertEqual(args.prolog_loglevel, 5)
+
+    def test_collects_remaining_ooanalyzer_args(self):
+        args = RUNNER.build_parser().parse_args(
+            ["--args", "--no-guessing", "--threads=1"]
+        )
+        self.assertEqual(
+            args.ooanalyzer_args,
+            ["--no-guessing", "--threads=1"],
+        )
+
+
+class SummaryTests(unittest.TestCase):
+    def test_writes_output_root_summary_with_metrics_and_failures(self):
+        with tempfile.TemporaryDirectory() as raw_directory:
+            output_dir = Path(raw_directory)
+            successful_run = output_dir / "successful fixture"
+            successful_run.mkdir()
+            (successful_run / RUNNER.EVALUATION_NAME).write_text(
+                "# successful fixture\n\n"
+                "Ground truth: ELF; Pharos structures: 10 (0 with vftables); "
+                "method detection recall 8/10 (0.80)\n\n"
+                "Micro-averaged over 2 classes: precision 0.75, recall 0.60.\n",
+                encoding="utf-8",
+            )
+            results = [
+                RUNNER.RunResult("successful fixture", "ok", str(successful_run)),
+                RUNNER.RunResult("failed-fixture", "failed", "bad | output"),
+            ]
+
+            summary_path = RUNNER._write_output_summary(output_dir, results)
+
+            self.assertEqual(summary_path, output_dir / RUNNER.SUMMARY_NAME)
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn(
+                "[successful fixture](successful%20fixture/evaluation.md)", summary
+            )
+            self.assertIn(
+                "| ok | 10 | 0 | 8/10 (0.80) | 0.75 | 0.60 |", summary
+            )
+            self.assertIn(
+                "| failed-fixture | failed |  |  |  |  |  | bad \\| output |",
+                summary,
+            )
 
 
 if __name__ == "__main__":

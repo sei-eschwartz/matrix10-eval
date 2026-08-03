@@ -53,6 +53,7 @@ Outputs are written under:
 
 ```text
 output/
+├── summary.md
 └── EXECUTABLE_NAME/
     ├── facts.pl
     ├── results.pl
@@ -61,6 +62,11 @@ output/
     ├── evaluation.md
     └── evaluation.log
 ```
+
+`summary.md` links to each detailed evaluation and presents structures,
+vftables, method detection recall, and micro-averaged precision/recall in a
+comparison table. Failed runs are included with their error details. It
+summarizes the executables selected for the current invocation.
 
 The runner continues after an individual failure and exits nonzero if any
 executable failed. Add `--fail-fast` to stop immediately.
@@ -96,6 +102,15 @@ $ uv run matrix10-eval --ooanalyzer /path/to/ooanalyzer
 The local process receives host paths for the input executable and generated
 artifacts. When `--ooanalyzer` is supplied, `--image` and `--docker` are
 ignored.
+
+Pass additional options directly to OOAnalyzer:
+
+```console
+$ uv run matrix10-eval --args --no-guessing
+```
+
+`--args` consumes all remaining command-line arguments, so it must come after
+fixture names and every other runner option.
 
 Reuse existing JSON outputs and rerun only the evaluations:
 
@@ -136,5 +151,5 @@ $ uv run python -m unittest -v tests/test_matrix10_eval.py
 ```
 
 The tests validate fixture discovery, stripped-to-debug ground-truth mapping,
-Docker command construction, shared base-address handling, and dry-run
-behavior without requiring a running Docker daemon.
+Docker command construction, shared base-address handling, output summary
+generation, and dry-run behavior without requiring a running Docker daemon.
